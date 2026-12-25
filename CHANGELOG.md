@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.16.2](https://github.com/wulukewu/nsysu-math/compare/v1.16.1...v1.16.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **crawler:** send the files each announcement is about ([ed85cb4](https://github.com/wulukewu/nsysu-math/commit/ed85cb41377f8f58e434b816d793eee6346234ed))
+* **docker:** install chrome without apt-key ([f541eaa](https://github.com/wulukewu/nsysu-math/commit/f541eaa1aa8a6439d82d1f7cd097405b867dce97))
+* **docker:** keep discord credentials out of the image ([f79447b](https://github.com/wulukewu/nsysu-math/commit/f79447b5fe51c190bf10950536c421740b34875b))
+
 ## [1.16.1](https://github.com/wulukewu/nsysu-math/compare/v1.16.0...v1.16.1) (2025-02-18)
 
 
