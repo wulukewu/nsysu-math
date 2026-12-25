@@ -153,9 +153,18 @@ The GitHub Action file (`run-crawler.yml`) in the `.github/workflows` directory 
 ## Script Details
 
 -   The script uses the specified environment variables to send the Discord message.
--   It scrapes the NSYSU math website table to check if there are any new announcements, based on the current Taiwan date.
--   If there are, it will format the message and send it to the Discord channel.
--   It sends only messages for the current date.
+-   It reads the announcements of the last 3 days and skips those the bot has already sent to the channel, so a delayed or skipped scheduled run doesn't lose an announcement.
+-   Each announcement is sent as one message together with the files it is about:
+    -   A new problem: the problem and the solution of the previous one (if it is already published).
+    -   A changed problem or a corrected solution: that file.
+    -   Files linked in the announcement itself, such as the winners list.
+-   If the file can't be found, the message links to the problem page instead, and the run is marked as failed.
+
+### Tests
+
+```bash
+python -m unittest
+```
 
 ## Troubleshooting
 
@@ -166,7 +175,7 @@ The GitHub Action file (`run-crawler.yml`) in the `.github/workflows` directory 
     -   Make sure your GitHub Actions is enabled for the forked repository.
     -   If using Docker, ensure the container is running with the correct environment variables.
 -   **Discord Bot Not Posting:**
-    -   Ensure your bot has the correct permissions in the channel.
+    -   Ensure your bot has the correct permissions in the channel: View Channel, Send Messages, Attach Files and Read Message History. Without Read Message History, only the announcements of the current day are sent.
     -   Verify that the Discord bot token and the guild and channel ids are correct.
 -   **Website Scraping Issues:**
     -   Verify the specified URL is still correct.
