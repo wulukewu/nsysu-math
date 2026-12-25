@@ -2,9 +2,15 @@ name: Run nsysu-math Crawler
 
 on:
   schedule:
-    # UTC+8 12:30 -> UTC+0 4:30, run every day.
-    - cron: "30 4 * * *"
+    # New problems are published around 12:00 (UTC+8). Run every 2 hours from 13:17 to 21:17 (UTC+8),
+    # because GitHub often delays or skips scheduled runs. What is already sent is skipped.
+    - cron: "17 5,7,9,11,13 * * *"
   workflow_dispatch:
+
+# Two runs at the same time could send the same announcement twice
+concurrency:
+  group: run-crawler
+  cancel-in-progress: false
 
 jobs:
   run-crawler:

@@ -5,6 +5,7 @@ import re
 import sys
 import traceback
 from datetime import date, datetime, time, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import NamedTuple
 from urllib.parse import unquote, urlparse
 
@@ -24,6 +25,10 @@ TAIWAN_TZ = timezone(timedelta(hours=8))
 # before that day's announcement is published, or not happen at all. Looking back a few days
 # catches those; the channel history is used to skip what was already sent.
 LOOKBACK_DAYS = 3
+
+# The site sometimes uploads an old file again without changes. Solutions are compared with the
+# files sent in this period, so that they are not sent twice.
+SENT_FILES_DAYS = 60
 
 DISCORD_MESSAGE_LIMIT = 2000
 FILE_EXTENSIONS = ('.pdf', '.doc', '.docx', '.xls', '.xlsx', '.jpg', '.png')
@@ -69,6 +74,10 @@ def parse_taiwan_date(text):
         return date(year + 1911, month, day)
     except ValueError:
         return None
+
+
+def format_taiwan_date(value):
+    return f'{value.year - 1911}.{value.month:02}.{value.day:02}'
 
 
 def parse_semester(text):
@@ -180,7 +189,7 @@ def read_problem_page(driver, problem_url):
 
 
 def scrape(today):
-    """Return (recent announcements, problem page). The page is None if nothing is recent."""
+    """Return (recent announcements, problem page)."""
     driver = create_driver()
     try:
         # Get the URLs of the news frame and the title frame
@@ -192,8 +201,6 @@ def scrape(today):
 
         recent = [a for a in read_announcements(driver, news_url)
                   if 0 <= (today - a.date).days <= LOOKBACK_DAYS]
-        if not recent:
-            return [], None
 
         driver.get(title_url)
         problem_link = driver.find_element(By.XPATH, '/html/body/div/table/tbody/tr[3]/td/p/b/span/a')
@@ -202,7 +209,28 @@ def scrape(today):
         driver.quit()
 
 
+def find_recent_solutions(page, today):
+    """Return (problem number, URL, upload date) of the solutions uploaded in the last few days."""
+    recent = []
+    for number, url in sorted(page.solutions.items()):
+        response = requests.head(url, verify=False, timeout=60, allow_redirects=True)
+        modified = response.headers.get('Last-Modified')
+        if not response.ok or not modified:
+            print(f'[WARNING] Can\'t tell when {url} was uploaded (HTTP {response.status_code})')
+            continue
+        upload_date = parsedate_to_datetime(modified).astimezone(TAIWAN_TZ).date()
+        if 0 <= (today - upload_date).days <= LOOKBACK_DAYS:
+            recent.append((number, url, upload_date))
+    return recent
+
+
+def format_solution_message(number, upload_date, semester):
+    prefix = f'{semester[0]}學年度第 {semester[1]} 學期' if semester else ''
+    return format_message(format_taiwan_date(upload_date), f'{prefix}第{number}題解答已上傳')
+
+
 def download(url):
+    """Return (file name, content)."""
     # The certificate is for *.nsysu.edu.tw, which doesn't cover www.math.nsysu.edu.tw
     response = requests.get(url, verify=False, timeout=60)
     response.raise_for_status()
@@ -210,11 +238,20 @@ def download(url):
     if file_name.lower().endswith('.pdf') and b'%PDF' not in response.content[:1024]:
         raise ValueError(f'{url} is not a PDF file')
     print(f'Downloaded {file_name}')
-    return discord.File(io.BytesIO(response.content), filename=file_name)
+    return file_name, response.content
 
 
-async def post(announcements, page, today, token, guild_id, channel_id):
-    """Send the announcements that are not in the channel yet. Return whether all went well."""
+async def send(channel, message, urls):
+    """Send the message with its files. Return the sizes of the files."""
+    # Text and files go in one message: either everything is sent or it is retried next run
+    files = [download(url) for url in urls]
+    print(f'[INFO] Sending message with {len(files)} file(s): {message}')
+    await channel.send(message, files=[discord.File(io.BytesIO(content), filename=name) for name, content in files])
+    return {len(content) for _, content in files}
+
+
+async def post(announcements, page, solutions, today, token, guild_id, channel_id):
+    """Send the announcements and solutions that are not in the channel yet. Return whether all went well."""
     succeeded = True
     # Only the REST API is used, so errors are raised here instead of leaving the bot hanging
     async with discord.Client(intents=discord.Intents.default()) as client:
@@ -224,14 +261,20 @@ async def post(announcements, page, today, token, guild_id, channel_id):
         member = await guild.fetch_member(client.user.id)
 
         sent = []
+        # Discord may change file names, so files are recognized by their size
+        sent_sizes = set()
         # Without this permission Discord returns an empty history instead of an error
         if channel.permissions_for(member).read_message_history:
-            since = datetime.combine(today - timedelta(days=LOOKBACK_DAYS), time(), TAIWAN_TZ)
-            sent = [squash(m.content) async for m in channel.history(after=since, limit=None)
-                    if m.author.id == client.user.id]
+            days = SENT_FILES_DAYS if solutions else LOOKBACK_DAYS
+            since = datetime.combine(today - timedelta(days=days), time(), TAIWAN_TZ)
+            async for message in channel.history(after=since, limit=None):
+                if message.author.id == client.user.id:
+                    sent.append(squash(message.content))
+                    sent_sizes.update(attachment.size for attachment in message.attachments)
         else:
             print('[WARNING] No "Read Message History" permission, only checking today\'s announcements')
             announcements = [a for a in announcements if a.date == today]
+            solutions = []
 
         for announcement in announcements:
             message = announcement.message[:DISCORD_MESSAGE_LIMIT]
@@ -245,10 +288,20 @@ async def post(announcements, page, today, token, guild_id, channel_id):
                     note = f'\n（找不到{"、".join(missing)}的檔案，請至 {page.url} 查看）'
                     message = message[:DISCORD_MESSAGE_LIMIT - len(note)] + note
                     succeeded = False
-                # Text and files go in one message: either everything is sent or it is retried next run
-                files = [download(url) for url in urls]
-                print(f'[INFO] Sending message with {len(files)} file(s): {message}')
-                await channel.send(message, files=files)
+                sent_sizes |= await send(channel, message, urls)
+            except Exception:
+                traceback.print_exc()
+                succeeded = False
+
+        # A solution usually comes with the announcement of the next problem. This sends the ones
+        # that didn't: uploaded late, or the last of the semester. If an announcement failed, wait
+        # for the next run, because it may include the solution.
+        for number, url, upload_date in solutions if succeeded else []:
+            try:
+                if len(download(url)[1]) in sent_sizes:
+                    print(f'[INFO] Already sent: solution of problem {number}')
+                    continue
+                sent_sizes |= await send(channel, format_solution_message(number, upload_date, page.semester), [url])
             except Exception:
                 traceback.print_exc()
                 succeeded = False
@@ -275,7 +328,11 @@ def main():
 
     announcements, page = scrape(today)
     print(f'[INFO] {len(announcements)} announcement(s) in the last {LOOKBACK_DAYS} days')
-    if announcements and not asyncio.run(post(announcements, page, today, token, guild_id, channel_id)):
+    solutions = find_recent_solutions(page, today)
+    print(f'[INFO] {len(solutions)} solution(s) uploaded in the last {LOOKBACK_DAYS} days')
+    if not announcements and not solutions:
+        return
+    if not asyncio.run(post(announcements, page, solutions, today, token, guild_id, channel_id)):
         sys.exit(1)
 
 

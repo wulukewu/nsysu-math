@@ -112,7 +112,7 @@ This repository includes a GitHub Actions workflow that automatically runs the s
 
 The GitHub Action file (`run-crawler.yml`) in the `.github/workflows` directory is configured to:
 
--   Run every day at 12:30 Taiwan Time (UTC+8), which translates to 04:30 UTC.
+-   Run every 2 hours from 13:17 to 21:17 Taiwan Time (UTC+8), which translates to 05:17 to 13:17 UTC. GitHub may delay or skip scheduled runs.
 -   Checkout the code.
 -   Set up Python 3.12.
 -   Install dependencies from `requirements.txt`.
@@ -158,6 +158,7 @@ The GitHub Action file (`run-crawler.yml`) in the `.github/workflows` directory 
     -   A new problem: the problem and the solution of the previous one (if it is already published).
     -   A changed problem or a corrected solution: that file.
     -   Files linked in the announcement itself, such as the winners list.
+-   A solution that didn't come with an announcement (uploaded late, or the last one of the semester) is sent on its own within 3 days of being uploaded.
 -   If the file can't be found, the message links to the problem page instead, and the run is marked as failed.
 
 ### Tests
@@ -175,7 +176,7 @@ python -m unittest
     -   Make sure your GitHub Actions is enabled for the forked repository.
     -   If using Docker, ensure the container is running with the correct environment variables.
 -   **Discord Bot Not Posting:**
-    -   Ensure your bot has the correct permissions in the channel: View Channel, Send Messages, Attach Files and Read Message History. Without Read Message History, only the announcements of the current day are sent.
+    -   Ensure your bot has the correct permissions in the channel: View Channel, Send Messages, Attach Files and Read Message History. Without Read Message History, only the announcements of the current day are sent, possibly more than once, and late solutions are not sent.
     -   Verify that the Discord bot token and the guild and channel ids are correct.
 -   **Website Scraping Issues:**
     -   Verify the specified URL is still correct.
