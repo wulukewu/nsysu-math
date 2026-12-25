@@ -1,94 +1,80 @@
+import asyncio
+import io
 import os
-from dotenv import load_dotenv
-
-import time
-from datetime import datetime, timedelta, timezone
-
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.chrome.service import Service
-from webdriver_manager.chrome import ChromeDriverManager
-import requests
+import re
+import sys
+import traceback
+from datetime import date, datetime, time, timedelta, timezone
+from typing import NamedTuple
+from urllib.parse import unquote, urlparse
 
 import discord
+import requests
+import urllib3
+from dotenv import load_dotenv
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from webdriver_manager.chrome import ChromeDriverManager
 
-def get_taiwan_date():
-    # Get the current UTC time
-    now_utc = datetime.now(timezone.utc)
+HOME_URL = 'https://www.math.nsysu.edu.tw/~problem/'
+TAIWAN_TZ = timezone(timedelta(hours=8))
 
-    # Convert to UTC+8
-    now_utc_plus_8 = now_utc + timedelta(hours=8)
+# GitHub may start the scheduled run many hours late, so the run of a given day can happen
+# before that day's announcement is published, or not happen at all. Looking back a few days
+# catches those; the channel history is used to skip what was already sent.
+LOOKBACK_DAYS = 3
 
-    # Calculate Taiwan year
-    taiwan_year = now_utc_plus_8.year - 1911
+DISCORD_MESSAGE_LIMIT = 2000
+FILE_EXTENSIONS = ('.pdf', '.doc', '.docx', '.xls', '.xlsx', '.jpg', '.png')
 
-    # Format the time as 'YYY.MM.DD'
-    formatted_time = f"{taiwan_year:03}.{now_utc_plus_8.month:02}.{now_utc_plus_8.day:02}"
+CHINESE_NUMBERS = {c: i for i, c in enumerate('一二三四五六七八九十', start=1)}
+NUMBER = r'(\d+|[一二三四五六七八九十])'
+PROBLEM_RE = re.compile(rf'第{NUMBER}題(解答)?')
+RELEASED_RE = re.compile(rf'第{NUMBER}題題目已於本日公[佈布]')
+CHANGED_RE = re.compile(r'更換|更改|更新|更正|修正|勘誤|有誤')
+SEMESTER_RE = re.compile(rf'(\d+)學年度第{NUMBER}學期')
 
-    # Print the formatted time
-    print(f'Current Taiwan date: {formatted_time}')
 
-    return formatted_time
+class Announcement(NamedTuple):
+    date: date
+    message: str     # what is posted to Discord
+    text: str        # the announcement itself
+    file_urls: list  # files linked from the announcement itself
 
-def dc_send(message, token, guild_id, channel_id):
-    # Set up Discord client with default intents
-    intents = discord.Intents.default()
-    client = discord.Client(intents=intents)
 
-    @client.event
-    async def on_ready():
-        # Print login information
-        print(f'We have logged in as {client.user}')
-        # Get the guild (server) by ID
-        guild = discord.utils.get(client.guilds, id=guild_id)
-        # Get the channel by ID
-        channel = discord.utils.get(guild.channels, id=channel_id)
-        # Send the message to the channel
-        await channel.send(message)
-        # Close the client after sending the message
-        await client.close()
+class ProblemPage(NamedTuple):
+    url: str
+    semester: tuple  # e.g. (115, 1), or None if it can't be read
+    questions: dict  # problem number -> URL
+    solutions: dict  # problem number -> URL
 
-    # Run the Discord client with the provided token
-    client.run(token)
 
-def dc_send_file(file_path, token, guild_id, channel_id):
-    # Set up Discord client with default intents
-    intents = discord.Intents.default()
-    client = discord.Client(intents=intents)
+def squash(text):
+    # The site's spacing is inconsistent ("第  1 學期"), so compare text without whitespace
+    return ''.join(text.split())
 
-    @client.event
-    async def on_ready():
-        # Print login information
-        print(f'We have logged in as {client.user}')
-        # Get the guild (server) by ID
-        guild = discord.utils.get(client.guilds, id=guild_id)
-        # Get the channel by ID
-        channel = discord.utils.get(guild.channels, id=channel_id)
-        # Send the file to the channel
-        await channel.send(file=discord.File(file_path))
-        # Close the client after sending the file
-        await client.close()
 
-    # Run the Discord client with the provided token
-    client.run(token)
+def to_number(text):
+    return CHINESE_NUMBERS.get(text) or int(text)
 
-# Load environment variables from .env file
-load_dotenv()
 
-# Get environment variables with error handling
-discord_token = os.getenv('DISCORD_TOKEN')
-if not discord_token:
-    raise ValueError("DISCORD_TOKEN environment variable not set")
+def parse_taiwan_date(text):
+    # '115.12.25' -> date(2026, 12, 25). The site sometimes omits zero padding ('113.6.18').
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', squash(text))
+    if not match:
+        return None
+    year, month, day = map(int, match.groups())
+    try:
+        return date(year + 1911, month, day)
+    except ValueError:
+        return None
 
-discord_guild_id = os.getenv('DISCORD_GUILD_ID')
-if not discord_guild_id:
-    raise ValueError("DISCORD_GUILD_ID environment variable not set")
-discord_guild_id = int(discord_guild_id)
 
-discord_channel_id = os.getenv('DISCORD_CHANNEL_ID')
-if not discord_channel_id:
-    raise ValueError("DISCORD_CHANNEL_ID environment variable not set")
-discord_channel_id = int(discord_channel_id)
+def parse_semester(text):
+    match = SEMESTER_RE.search(squash(text))
+    return (int(match[1]), to_number(match[2])) if match else None
+
 
 def format_message(input_date, input_message):
     # Format the message with the date and message content
@@ -97,132 +83,201 @@ def format_message(input_date, input_message):
     else:
         return f'{input_date}:\n{input_message}'
 
-# Set up ChromeDriver with options
-options = webdriver.ChromeOptions()
-options.add_argument("--headless")  
-options.add_argument('--no-sandbox')
-options.add_argument('--disable-dev-shm-usage')
-options.add_argument('--disable-gpu')
-options.add_argument('--window-size=1920x1080')
-options.add_argument('--ignore-certificate-errors')
-options.add_argument('--allow-insecure-localhost')
 
-# Initialize the ChromeDriver
-# driver = webdriver.Chrome(options=options) # works on local
-service = Service(executable_path=ChromeDriverManager().install())
-driver = webdriver.Chrome(service=service, options=options)
+def select_files(announcement, page):
+    """Return (URLs of the files the announcement is about, names of files that should exist but don't)."""
+    questions, solutions = page.questions, page.solutions
+    semester = parse_semester(announcement.text)
+    if semester and page.semester and semester != page.semester:
+        # Same problem number, different semester: these would be the wrong files
+        questions, solutions = {}, {}
 
-print("Chrome version:", driver.capabilities['browserVersion'])
-print("ChromeDriver version:", driver.capabilities['chrome']['chromedriverVersion'])
+    urls = list(announcement.file_urls)
+    missing = []
 
-# Navigate to the home problem page
-driver.get('https://www.math.nsysu.edu.tw/~problem/')
+    def add(number, is_solution):
+        url = (solutions if is_solution else questions).get(number)
+        if url:
+            urls.append(url)
+        else:
+            missing.append(f'第{number}題{"解答" if is_solution else "題目"}')
 
-# Get the URL of news frame
-news_frame_element = driver.find_element(By.XPATH, '/html/frameset/frameset/frame[2]')
-news_frame_url = news_frame_element.get_attribute('src')
-print(f'URL of the news frame: {news_frame_url}')
+    for sentence in re.split(r'[。！!\n]', announcement.text):
+        sentence = squash(sentence)
+        released = RELEASED_RE.search(sentence)
+        if released:
+            # A new problem comes with the solution of the previous one, unless that one is late
+            number = to_number(released[1])
+            add(number, is_solution=False)
+            if number - 1 in solutions:
+                urls.append(solutions[number - 1])
+        elif CHANGED_RE.search(sentence):
+            for number, solution in PROBLEM_RE.findall(sentence):
+                add(to_number(number), is_solution=bool(solution))
 
-# Get the URL of title frame
-title_frame_element = driver.find_element(By.XPATH, '/html/frameset/frameset/frame[1]')
-title_frame_url = title_frame_element.get_attribute('src')
-print(f'URL of the title frame: {title_frame_url}')
-
-# Navigate to the news frame URL
-driver.get(news_frame_url)
-
-# Find the table element
-table_element = driver.find_element(By.XPATH, '/html/body/div/table')
-# Get all rows in the table
-rows = table_element.find_elements(By.TAG_NAME, 'tr')
-
-# Get the current date in Taiwan format
-now_date = get_taiwan_date()
-
-# Initialize the number of files to send
-files_num_to_send = 0
-
-# Iterate over the rows from the last to the first
-for row in reversed(rows):
-    # Get all columns in the row
-    columns = row.find_elements(By.TAG_NAME, 'td')
-    if len(columns) >= 2:
-        # Extract the date and message from the columns
-        announced_date = columns[0].text.strip()
-        announced_message = columns[1].text
-        print(f'{announced_date}: {announced_message}')
-
-        # Check if the announced date matches the current date
-        if announced_date == now_date:
-
-            # Check if the message contains the announcement
-            if "題目已於本日公佈" in announced_message:
-                files_num_to_send = 2
-            else:
-                files_num_to_send = 1
-
-            print('[INFO] Sending message to the Discord channel...')
-            
-            # Format the message
-            message = format_message(announced_date, announced_message)
-            print(f'Discord send message: {message}')
-
-            # Send the message to the Discord channel
-            dc_send(message, discord_token, discord_guild_id, discord_channel_id)
-    else:
-        print('No columns found')
-        break
-
-# Check if there are files to send
-if files_num_to_send > 0:
-    # Send the files to the Discord channel
-    print(f'[INFO] Sending {files_num_to_send} file{"s" if files_num_to_send > 1 else ""} to the Discord channel...')
-
-    # Create the directory if it doesn't exist
-    os.makedirs('./files', exist_ok=True)
-
-    # Navigate to the title frame URL
-    driver.get(title_frame_url)
-
-    # Get the URL of problem frame
-    problem_frame_element = driver.find_element(By.XPATH, '/html/body/div/table/tbody/tr[3]/td/p/b/span/a')
-    problem_frame_url = problem_frame_element.get_attribute('href')
-    print(f'URL of the frame: {problem_frame_url}')
-
-    # Navigate to the problem frame URL
-    driver.get(problem_frame_url)
-
-    frame_element = driver.find_element(By.XPATH, '/html/body/div')
-    paragraphs = frame_element.find_elements(By.TAG_NAME, 'p')
-
-    file_urls = []
-    for paragraph in reversed(paragraphs):
-        # print(paragraph.text)
-        # Check if there is an <a> tag inside the paragraph
-        a_tags = paragraph.find_elements(By.TAG_NAME, 'a')
-        if a_tags:
-            for a_tag in a_tags:
-                url = a_tag.get_attribute('href')
-                if url:
-                    file_urls.append(url)
-                    if len(file_urls) == files_num_to_send:
-                        break
-        if len(file_urls) == files_num_to_send:
-            break
-    # print(file_urls)
-
-    for file_url in file_urls:
-        # Download the file
-        response = requests.get(file_url, verify=False)
-        file_name = os.path.join('./files', os.path.basename(file_url))
-
-        with open(file_name, 'wb') as file:
-            file.write(response.content)
-            print(f'Downloaded {file_name}')
-
-        # Send the downloaded file to the Discord channel
-        dc_send_file(file_name, discord_token, discord_guild_id, discord_channel_id)
+    return list(dict.fromkeys(urls)), missing
 
 
-# Quit the driver
-driver.quit()
+def create_driver():
+    # Set up ChromeDriver with options
+    options = webdriver.ChromeOptions()
+    options.add_argument('--headless')
+    options.add_argument('--no-sandbox')
+    options.add_argument('--disable-dev-shm-usage')
+    options.add_argument('--disable-gpu')
+    options.add_argument('--window-size=1920x1080')
+    options.add_argument('--ignore-certificate-errors')
+    options.add_argument('--allow-insecure-localhost')
+
+    service = Service(executable_path=ChromeDriverManager().install())
+    driver = webdriver.Chrome(service=service, options=options)
+    print('Chrome version:', driver.capabilities['browserVersion'])
+    print('ChromeDriver version:', driver.capabilities['chrome']['chromedriverVersion'])
+    return driver
+
+
+def read_announcements(driver, news_url):
+    """Return the announcements on the news page, oldest first."""
+    driver.get(news_url)
+    table = driver.find_element(By.XPATH, '/html/body/div/table')
+
+    announcements = []
+    for row in reversed(table.find_elements(By.TAG_NAME, 'tr')):
+        columns = row.find_elements(By.TAG_NAME, 'td')
+        if len(columns) < 2:
+            continue
+        date_text, text = columns[0].text.strip(), columns[1].text
+        announced_date = parse_taiwan_date(date_text)
+        if not announced_date:
+            print(f'[WARNING] Skipping a row without a valid date: {date_text!r}')
+            continue
+
+        links = [a.get_attribute('href') for a in columns[1].find_elements(By.TAG_NAME, 'a')]
+        file_urls = [url for url in links if url and urlparse(url).path.lower().endswith(FILE_EXTENSIONS)]
+        message = format_message(date_text, text)
+        announcements.append(Announcement(announced_date, message, text, file_urls))
+    return announcements
+
+
+def read_problem_page(driver, problem_url):
+    driver.get(problem_url)
+    content = driver.find_element(By.XPATH, '/html/body/div')
+
+    questions, solutions = {}, {}
+    # Each problem is one paragraph: <a>第八題</a>（115.12.25∼116.01.08）<a>解答</a>
+    for paragraph in content.find_elements(By.TAG_NAME, 'p'):
+        match = PROBLEM_RE.match(squash(paragraph.text))
+        if not match:
+            continue
+        number = to_number(match[1])
+        for link in paragraph.find_elements(By.TAG_NAME, 'a'):
+            url, label = link.get_attribute('href'), squash(link.text)
+            if url and '解答' in label:
+                solutions.setdefault(number, url)
+            elif url and '題' in label:
+                questions.setdefault(number, url)
+    return ProblemPage(problem_url, parse_semester(content.text), questions, solutions)
+
+
+def scrape(today):
+    """Return (recent announcements, problem page). The page is None if nothing is recent."""
+    driver = create_driver()
+    try:
+        # Get the URLs of the news frame and the title frame
+        driver.get(HOME_URL)
+        news_url = driver.find_element(By.XPATH, '/html/frameset/frameset/frame[2]').get_attribute('src')
+        title_url = driver.find_element(By.XPATH, '/html/frameset/frameset/frame[1]').get_attribute('src')
+        print(f'URL of the news frame: {news_url}')
+        print(f'URL of the title frame: {title_url}')
+
+        recent = [a for a in read_announcements(driver, news_url)
+                  if 0 <= (today - a.date).days <= LOOKBACK_DAYS]
+        if not recent:
+            return [], None
+
+        driver.get(title_url)
+        problem_link = driver.find_element(By.XPATH, '/html/body/div/table/tbody/tr[3]/td/p/b/span/a')
+        return recent, read_problem_page(driver, problem_link.get_attribute('href'))
+    finally:
+        driver.quit()
+
+
+def download(url):
+    # The certificate is for *.nsysu.edu.tw, which doesn't cover www.math.nsysu.edu.tw
+    response = requests.get(url, verify=False, timeout=60)
+    response.raise_for_status()
+    file_name = unquote(os.path.basename(urlparse(url).path))
+    if file_name.lower().endswith('.pdf') and b'%PDF' not in response.content[:1024]:
+        raise ValueError(f'{url} is not a PDF file')
+    print(f'Downloaded {file_name}')
+    return discord.File(io.BytesIO(response.content), filename=file_name)
+
+
+async def post(announcements, page, today, token, guild_id, channel_id):
+    """Send the announcements that are not in the channel yet. Return whether all went well."""
+    succeeded = True
+    # Only the REST API is used, so errors are raised here instead of leaving the bot hanging
+    async with discord.Client(intents=discord.Intents.default()) as client:
+        await client.login(token)
+        guild = await client.fetch_guild(guild_id)
+        channel = await guild.fetch_channel(channel_id)
+        member = await guild.fetch_member(client.user.id)
+
+        sent = []
+        # Without this permission Discord returns an empty history instead of an error
+        if channel.permissions_for(member).read_message_history:
+            since = datetime.combine(today - timedelta(days=LOOKBACK_DAYS), time(), TAIWAN_TZ)
+            sent = [squash(m.content) async for m in channel.history(after=since, limit=None)
+                    if m.author.id == client.user.id]
+        else:
+            print('[WARNING] No "Read Message History" permission, only checking today\'s announcements')
+            announcements = [a for a in announcements if a.date == today]
+
+        for announcement in announcements:
+            message = announcement.message[:DISCORD_MESSAGE_LIMIT]
+            if any(content.startswith(squash(message)) for content in sent):
+                print(f'[INFO] Already sent: {message}')
+                continue
+            try:
+                urls, missing = select_files(announcement, page)
+                if missing:
+                    print(f'[WARNING] Not found on {page.url}: {missing}')
+                    note = f'\n（找不到{"、".join(missing)}的檔案，請至 {page.url} 查看）'
+                    message = message[:DISCORD_MESSAGE_LIMIT - len(note)] + note
+                    succeeded = False
+                # Text and files go in one message: either everything is sent or it is retried next run
+                files = [download(url) for url in urls]
+                print(f'[INFO] Sending message with {len(files)} file(s): {message}')
+                await channel.send(message, files=files)
+            except Exception:
+                traceback.print_exc()
+                succeeded = False
+    return succeeded
+
+
+def get_env(name):
+    value = os.getenv(name)
+    if not value:
+        raise ValueError(f'{name} environment variable not set')
+    return value
+
+
+def main():
+    # Load environment variables from .env file
+    load_dotenv()
+    token = get_env('DISCORD_TOKEN')
+    guild_id = int(get_env('DISCORD_GUILD_ID'))
+    channel_id = int(get_env('DISCORD_CHANNEL_ID'))
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    today = datetime.now(TAIWAN_TZ).date()
+    print(f'Current Taiwan date: {today}')
+
+    announcements, page = scrape(today)
+    print(f'[INFO] {len(announcements)} announcement(s) in the last {LOOKBACK_DAYS} days')
+    if announcements and not asyncio.run(post(announcements, page, today, token, guild_id, channel_id)):
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
