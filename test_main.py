@@ -1,7 +1,8 @@
 import unittest
 from datetime import date
 
-from main import Announcement, ProblemPage, parse_semester, parse_taiwan_date, select_files
+from main import (Announcement, ProblemPage, format_solution_message, format_taiwan_date, parse_semester,
+                  parse_taiwan_date, select_files)
 
 PAGE = ProblemPage(
     url='page',
@@ -53,6 +54,10 @@ class ParseTest(unittest.TestCase):
 
     def test_semester(self):
         self.assertEqual(parse_semester('115學年度第一學期 成績'), (115, 1))
+
+    def test_solution_message(self):
+        self.assertEqual(format_taiwan_date(date(2027, 1, 8)), '116.01.08')
+        self.assertEqual(format_solution_message(8, date(2027, 1, 8), (115, 1)), '116.01.08: 115學年度第 1 學期第8題解答已上傳')
 
 
 if __name__ == '__main__':
