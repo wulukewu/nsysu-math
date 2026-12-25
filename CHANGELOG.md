@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.17.0](https://github.com/wulukewu/nsysu-math/compare/v1.16.2...v1.17.0) (2026-12-25)
+
+
+### Features
+
+* **crawler:** send solutions uploaded without an announcement ([64221fe](https://github.com/wulukewu/nsysu-math/commit/64221feded7e58d0e8d73b15c4850d8aea7d4087))
+
 ## [1.16.2](https://github.com/wulukewu/nsysu-math/compare/v1.16.1...v1.16.2) (2026-12-25)
 
 
