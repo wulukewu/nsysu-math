@@ -80,7 +80,7 @@ This will create the docker image that contains all the dependencies.
 
 ### 2. Running the Docker Container
 
-To run the Docker container, you will need to pass the Discord bot token, guild ID, and channel ID as build arguments during the build step or as environment variables at runtime. Example:
+To run the Docker container, you will need to pass the Discord bot token, guild ID, and channel ID as environment variables at runtime. Example:
 
 ```bash
 docker run --rm \
